@@ -141,10 +141,15 @@ jobs:
           echo "PyTorch runtime ready."
 
           mkdir -p artifacts
+          set +e
           "${PYTHON_BIN}" scripts/ppu_smoke_test.py \
             --require-accelerator \
             --summary-json artifacts/test-results.json \
-            --failed-detail-json artifacts/failed-tests-detail.json
+            --failed-detail-json artifacts/failed-tests-detail.json \
+            2>&1 | awk '!/ALINPU|ACOMPUTE|device caps|PPU-ZW/'
+          rc="${PIPESTATUS[0]}"
+          set -e
+          exit "${rc}"
 
       - name: Export CRCR JSON outputs
         id: export
