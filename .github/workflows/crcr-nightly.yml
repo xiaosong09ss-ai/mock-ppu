@@ -38,4 +38,4 @@ jobs:
       job_name: accelerator-nightly-smoke
       runner_label: ${{ github.event.inputs.runner_label || 'ac-l-ppu810e-8-16-1' }}
       upstream_sha: ${{ github.event.inputs.pytorch_commit || '' }}
-      enable_callback: ${{ github.event_name == 'schedule' || inputs.enable_callback == true }}
+      enable_callback: ${{ github.event_name == 'schedule' || inputs.enable_callback == true || github.event.inputs.enable_callback == 'true' }}

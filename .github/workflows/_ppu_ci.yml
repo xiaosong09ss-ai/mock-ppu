@@ -102,8 +102,20 @@ jobs:
       test_results: ${{ steps.export.outputs.test_results }}
       failed_tests_detail: ${{ steps.export.outputs.failed_tests_detail }}
     steps:
-      - name: Checkout mock-ppu
-        uses: actions/checkout@v4
+      - name: Checkout mock-ppu (HTTP/1.1 tarball)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rm -rf "${GITHUB_WORKSPACE:?}"/* "${GITHUB_WORKSPACE:?}"/.[!.]* 2>/dev/null || true
+          curl --http1.1 -fSL --retry 4 --retry-delay 2 --max-time 60 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/tarball/${GITHUB_SHA}" \
+            -o /tmp/repo.tar.gz
+          tar -xzf /tmp/repo.tar.gz --strip-components=1 -C "${GITHUB_WORKSPACE}"
+          rm -f /tmp/repo.tar.gz
+          test -f "${GITHUB_WORKSPACE}/scripts/ppu_smoke_test.py"
 
       - name: Run PyTorch accelerator smoke test suite
         id: smoke
