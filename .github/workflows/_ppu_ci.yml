@@ -1,0 +1,231 @@
+name: "Mock Accelerator CRCR Reusable CI"
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "CRCR 触发模式：pull_request 或 nightly"
+        required: true
+        type: string
+      job_name:
+        description: "上报到 CRCR/HUD 的标准作业名"
+        required: false
+        default: "accelerator-smoke-test"
+        type: string
+      runner_label:
+        description: "Self-hosted ARC Runner ScaleSet 标签"
+        required: false
+        default: "ac-l-ppu810e-8-16-1"
+        type: string
+      upstream_sha:
+        description: "被测上游 PyTorch commit SHA（为空时 nightly 自动解析 pytorch/pytorch main HEAD）"
+        required: false
+        default: ""
+        type: string
+      upstream_pr:
+        description: "被测上游 PyTorch PR 编号（仅 PR 模式）"
+        required: false
+        default: ""
+        type: string
+      pr_action:
+        description: "上游 PR action（opened / reopened / synchronize / closed）"
+        required: false
+        default: ""
+        type: string
+      enable_callback:
+        description: "是否调用官方 cross-repo-ci-relay-callback 上报状态"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  extract:
+    name: "Extract & Filter"
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.meta.outputs.should_run }}
+      resolved_sha: ${{ steps.meta.outputs.resolved_sha }}
+      resolved_pr: ${{ steps.meta.outputs.resolved_pr }}
+    steps:
+      - name: Resolve CRCR context
+        id: meta
+        env:
+          MODE: ${{ inputs.mode }}
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+          UPSTREAM_PR: ${{ inputs.upstream_pr }}
+          PR_ACTION: ${{ inputs.pr_action }}
+        run: |
+          set -euo pipefail
+
+          should_run="true"
+          if [[ "${MODE}" == "pull_request" && "${PR_ACTION}" == "closed" ]]; then
+            echo "Upstream PR #${UPSTREAM_PR} was closed; skipping accelerator hardware run."
+            should_run="false"
+          fi
+
+          resolved_sha="${UPSTREAM_SHA}"
+          if [[ -z "${resolved_sha}" && "${MODE}" == "nightly" ]]; then
+            resolved_sha="$(git ls-remote https://github.com/pytorch/pytorch.git refs/heads/main | awk '{print $1}' | head -n 1)"
+            echo "Resolved pytorch/pytorch main HEAD SHA: ${resolved_sha}"
+          fi
+          if [[ -z "${resolved_sha}" ]]; then
+            resolved_sha="${GITHUB_SHA}"
+          fi
+
+          echo "should_run=${should_run}" >> "${GITHUB_OUTPUT}"
+          echo "resolved_sha=${resolved_sha}" >> "${GITHUB_OUTPUT}"
+          echo "resolved_pr=${UPSTREAM_PR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report in_progress to CRCR (PR repository_dispatch)
+        if: >-
+          inputs.mode == 'pull_request' &&
+          inputs.enable_callback == true &&
+          steps.meta.outputs.should_run == 'true' &&
+          github.event_name == 'repository_dispatch'
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        with:
+          status: in_progress
+          job-name: ${{ inputs.job_name }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}
+
+  accel-test:
+    name: "Run Accelerator Tests"
+    needs: [extract]
+    if: needs.extract.outputs.should_run == 'true'
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 30
+    outputs:
+      test_results: ${{ steps.export.outputs.test_results }}
+      failed_tests_detail: ${{ steps.export.outputs.failed_tests_detail }}
+    steps:
+      - name: Checkout mock-ppu
+        uses: actions/checkout@v4
+
+      - name: Run PyTorch accelerator smoke test suite
+        id: smoke
+        run: |
+          set -euo pipefail
+          if [[ -r /etc/profile.d/ppu-env.sh ]]; then
+            # shellcheck disable=SC1091
+            source /etc/profile.d/ppu-env.sh
+          fi
+
+          # 自动查找安装了 PyTorch 的 Python 解释器
+          PYTHON_BIN=""
+          for cand in python3 python /opt/conda/bin/python /usr/local/bin/python3; do
+            if command -v "${cand}" >/dev/null 2>&1 && "${cand}" -c "import torch" >/dev/null 2>&1; then
+              PYTHON_BIN="$(command -v "${cand}")"
+              break
+            fi
+          done
+          if [[ -z "${PYTHON_BIN}" ]]; then
+            echo "::error::未在容器中找到可用的 PyTorch Python 解释器"
+            exit 1
+          fi
+          echo "PyTorch runtime ready."
+
+          mkdir -p artifacts
+          "${PYTHON_BIN}" scripts/ppu_smoke_test.py \
+            --require-accelerator \
+            --summary-json artifacts/test-results.json \
+            --failed-detail-json artifacts/failed-tests-detail.json
+
+      - name: Export CRCR JSON outputs
+        id: export
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          summary_file = "artifacts/test-results.json"
+          failed_file = "artifacts/failed-tests-detail.json"
+
+          summary_str = ""
+          if os.path.isfile(summary_file):
+              with open(summary_file, encoding="utf-8") as handle:
+                  summary_str = json.dumps(json.load(handle), separators=(",", ":"))
+
+          failed_str = ""
+          if os.path.isfile(failed_file):
+              with open(failed_file, encoding="utf-8") as handle:
+                  failed_list = json.load(handle)
+              if failed_list:
+                  failed_str = json.dumps(failed_list, separators=(",", ":"))
+
+          with open(out_path, "a", encoding="utf-8") as out:
+              out.write(f"test_results<<EOF_CRCR_SUMMARY\n{summary_str}\nEOF_CRCR_SUMMARY\n")
+              out.write(f"failed_tests_detail<<EOF_CRCR_FAILED\n{failed_str}\nEOF_CRCR_FAILED\n")
+          PY
+
+      - name: Upload test result artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.job_name }}-results
+          path: artifacts/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  report:
+    name: "Report CRCR Result"
+    needs: [extract, accel-test]
+    if: always() && needs.extract.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write job summary
+        env:
+          MODE: ${{ inputs.mode }}
+          JOB_NAME: ${{ inputs.job_name }}
+          UPSTREAM_SHA: ${{ needs.extract.outputs.resolved_sha }}
+          UPSTREAM_PR: ${{ needs.extract.outputs.resolved_pr }}
+          CONCLUSION: ${{ needs.accel-test.result }}
+          TEST_RESULTS: ${{ needs.accel-test.outputs.test_results }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## CRCR Test Report"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Mode | \`${MODE}\` |"
+            echo "| Job Name | \`${JOB_NAME}\` |"
+            echo "| Upstream PR | \`${UPSTREAM_PR:-N/A}\` |"
+            echo "| Upstream SHA | \`${UPSTREAM_SHA}\` |"
+            echo "| Conclusion | \`${CONCLUSION}\` |"
+            echo "| Test Results | \`${TEST_RESULTS:-none}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Report completed to CRCR (PR repository_dispatch)
+        if: >-
+          inputs.mode == 'pull_request' &&
+          inputs.enable_callback == true &&
+          github.event_name == 'repository_dispatch'
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        with:
+          status: completed
+          conclusion: ${{ needs.accel-test.result }}
+          job-name: ${{ inputs.job_name }}
+          test-results: ${{ needs.accel-test.outputs.test_results }}
+          failed-tests-detail: ${{ needs.accel-test.outputs.failed_tests_detail }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}
+
+      - name: Report completed to CRCR (Nightly self-report)
+        if: >-
+          inputs.mode == 'nightly' &&
+          inputs.enable_callback == true
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        with:
+          status: completed
+          conclusion: ${{ needs.accel-test.result }}
+          event-type: nightly
+          delivery-id: ${{ needs.extract.outputs.resolved_sha }}
+          job-name: ${{ inputs.job_name }}
+          test-results: ${{ needs.accel-test.outputs.test_results }}
+          failed-tests-detail: ${{ needs.accel-test.outputs.failed_tests_detail }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}

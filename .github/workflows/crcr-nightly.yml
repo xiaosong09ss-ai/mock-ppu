@@ -1,0 +1,41 @@
+name: "PyTorch CRCR Nightly (Mock Accelerator)"
+
+on:
+  schedule:
+    # 每日北京时间 04:00 (UTC 20:00) 定时执行 Nightly 回归
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      pytorch_commit:
+        description: "指定被测上游 pytorch/pytorch 40 位 commit SHA（留空则自动解析 main HEAD）"
+        required: false
+        default: ""
+        type: string
+      enable_callback:
+        description: "是否调用官方 CRCR Callback 上报（未入 allowlist 时官方会安全返回 ignored，可配 CRCR_CALLBACK_URL 指向测试中继）"
+        required: false
+        default: true
+        type: boolean
+      runner_label:
+        description: "Self-hosted ARC Runner 标签"
+        required: false
+        default: "ac-l-ppu810e-8-16-1"
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: crcr-nightly-mock-ppu
+  cancel-in-progress: false
+
+jobs:
+  accel-nightly:
+    uses: ./.github/workflows/_ppu_ci.yml
+    with:
+      mode: nightly
+      job_name: accelerator-nightly-smoke
+      runner_label: ${{ github.event.inputs.runner_label || 'ac-l-ppu810e-8-16-1' }}
+      upstream_sha: ${{ github.event.inputs.pytorch_commit || '' }}
+      enable_callback: ${{ github.event_name == 'schedule' || inputs.enable_callback == true }}

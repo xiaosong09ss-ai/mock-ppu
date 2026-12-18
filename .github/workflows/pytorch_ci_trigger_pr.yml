@@ -1,0 +1,46 @@
+name: "PyTorch CI Trigger PR (CRCR)"
+
+on:
+  repository_dispatch:
+    types: [pull_request]
+  workflow_dispatch:
+    inputs:
+      upstream_pr:
+        description: "模拟上游 PyTorch PR 编号（可选）"
+        required: false
+        default: "0"
+        type: string
+      upstream_sha:
+        description: "模拟上游 PyTorch commit SHA（可选，留空则使用当前仓库 SHA）"
+        required: false
+        default: ""
+        type: string
+      runner_label:
+        description: "Self-hosted ARC Runner 标签"
+        required: false
+        default: "ac-l-ppu810e-8-16-1"
+        type: string
+
+run-name: >-
+  [CRCR PR #${{ github.event.client_payload.payload.pull_request.number || github.event.inputs.upstream_pr || 'manual' }}]
+  ${{ github.event.client_payload.payload.action || 'workflow_dispatch' }}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: crcr-pr-${{ github.event.client_payload.payload.pull_request.number || github.event.inputs.upstream_pr || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  accel-ci:
+    uses: ./.github/workflows/_ppu_ci.yml
+    with:
+      mode: pull_request
+      job_name: accelerator-smoke-test
+      runner_label: ${{ github.event.inputs.runner_label || 'ac-l-ppu810e-8-16-1' }}
+      upstream_sha: ${{ github.event.client_payload.payload.pull_request.head.sha || github.event.inputs.upstream_sha || '' }}
+      upstream_pr: ${{ format('{0}', github.event.client_payload.payload.pull_request.number || github.event.inputs.upstream_pr || '') }}
+      pr_action: ${{ github.event.client_payload.payload.action || 'manual' }}
+      enable_callback: ${{ github.event_name == 'repository_dispatch' }}
