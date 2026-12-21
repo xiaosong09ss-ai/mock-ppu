@@ -40,6 +40,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 jobs:
@@ -50,6 +51,7 @@ jobs:
       should_run: ${{ steps.meta.outputs.should_run }}
       resolved_sha: ${{ steps.meta.outputs.resolved_sha }}
       resolved_pr: ${{ steps.meta.outputs.resolved_pr }}
+      in_progress_reported: ${{ steps.report_started.outcome == 'success' }}
     steps:
       - name: Resolve CRCR context
         id: meta
@@ -80,17 +82,48 @@ jobs:
           echo "resolved_sha=${resolved_sha}" >> "${GITHUB_OUTPUT}"
           echo "resolved_pr=${UPSTREAM_PR}" >> "${GITHUB_OUTPUT}"
 
-      - name: Report in_progress to CRCR (PR repository_dispatch)
+      - name: Validate CRCR callback URL
         if: >-
           inputs.mode == 'pull_request' &&
           inputs.enable_callback == true &&
           steps.meta.outputs.should_run == 'true' &&
           github.event_name == 'repository_dispatch'
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        env:
+          CALLBACK_URL: ${{ vars.CRCR_CALLBACK_URL }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          raw = os.environ.get("CALLBACK_URL", "").strip()
+          if not raw:
+              raise SystemExit(
+                  "Repository variable CRCR_CALLBACK_URL is empty. "
+                  "Set it to your CRCR callback endpoint (https://<host>/github/callback) "
+                  "to prevent falling back to the upstream production default."
+              )
+          url = urlparse(raw)
+          if url.scheme != "https" or not url.hostname:
+              raise SystemExit(f"CRCR_CALLBACK_URL must be an https URL, got: {raw!r}")
+          if url.path not in ("/github/callback", "/github/callback/") or url.query or url.fragment:
+              raise SystemExit(
+                  f"CRCR_CALLBACK_URL must end with /github/callback without query/fragment, got: {raw!r}"
+              )
+          print(f"Validated CRCR callback endpoint host={url.hostname} path={url.path}")
+          PY
+
+      - name: Report in_progress to CRCR (PR repository_dispatch)
+        id: report_started
+        if: >-
+          inputs.mode == 'pull_request' &&
+          inputs.enable_callback == true &&
+          steps.meta.outputs.should_run == 'true' &&
+          github.event_name == 'repository_dispatch'
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@59b90c63ad1d680a4d65e31e3f2194ad0a1d95e0
         with:
           status: in_progress
           job-name: ${{ inputs.job_name }}
-          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL }}
 
   accel-test:
     name: "Run Accelerator Tests"
@@ -201,6 +234,7 @@ jobs:
           JOB_NAME: ${{ inputs.job_name }}
           UPSTREAM_SHA: ${{ needs.extract.outputs.resolved_sha }}
           UPSTREAM_PR: ${{ needs.extract.outputs.resolved_pr }}
+          IN_PROGRESS_REPORTED: ${{ needs.extract.outputs.in_progress_reported }}
           CONCLUSION: ${{ needs.accel-test.result }}
           TEST_RESULTS: ${{ needs.accel-test.outputs.test_results }}
         run: |
@@ -214,6 +248,7 @@ jobs:
             echo "| Job Name | \`${JOB_NAME}\` |"
             echo "| Upstream PR | \`${UPSTREAM_PR:-N/A}\` |"
             echo "| Upstream SHA | \`${UPSTREAM_SHA}\` |"
+            echo "| In-Progress Reported | \`${IN_PROGRESS_REPORTED:-false}\` |"
             echo "| Conclusion | \`${CONCLUSION}\` |"
             echo "| Test Results | \`${TEST_RESULTS:-none}\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -222,21 +257,23 @@ jobs:
         if: >-
           inputs.mode == 'pull_request' &&
           inputs.enable_callback == true &&
-          github.event_name == 'repository_dispatch'
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+          github.event_name == 'repository_dispatch' &&
+          needs.extract.outputs.in_progress_reported == 'true'
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@59b90c63ad1d680a4d65e31e3f2194ad0a1d95e0
         with:
           status: completed
           conclusion: ${{ needs.accel-test.result }}
           job-name: ${{ inputs.job_name }}
           test-results: ${{ needs.accel-test.outputs.test_results }}
           failed-tests-detail: ${{ needs.accel-test.outputs.failed_tests_detail }}
-          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL }}
 
       - name: Report completed to CRCR (Nightly self-report)
         if: >-
           inputs.mode == 'nightly' &&
-          inputs.enable_callback == true
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+          inputs.enable_callback == true &&
+          vars.CRCR_CALLBACK_URL != ''
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@59b90c63ad1d680a4d65e31e3f2194ad0a1d95e0
         with:
           status: completed
           conclusion: ${{ needs.accel-test.result }}
@@ -245,4 +282,4 @@ jobs:
           job-name: ${{ inputs.job_name }}
           test-results: ${{ needs.accel-test.outputs.test_results }}
           failed-tests-detail: ${{ needs.accel-test.outputs.failed_tests_detail }}
-          callback-url: ${{ vars.CRCR_CALLBACK_URL || 'https://gwuj7w5coh4y4l66urspge6mnm0pwaxq.lambda-url.us-east-1.on.aws/github/callback/' }}
+          callback-url: ${{ vars.CRCR_CALLBACK_URL }}
