@@ -1,9 +1,7 @@
 name: "PyTorch CRCR Nightly (Mock Accelerator)"
 
 on:
-  schedule:
-    # 每日北京时间 04:00 (UTC 20:00) 定时执行 Nightly 回归
-    - cron: "0 20 * * *"
+  # 定时任务已关闭（如需恢复每日北京时间 04:00 定时跑，可重新启用 schedule: cron "0 20 * * *"）
   workflow_dispatch:
     inputs:
       pytorch_commit:
